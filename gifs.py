@@ -3,18 +3,19 @@ import contextlib
 import errno
 import fcntl
 import hashlib
-import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.parse import quote, unquote, urlsplit
-from PIL import Image, ImageStat
+import zlib
 
 CACHE_TTL = 3600
 TEMP_TTL = 300
@@ -206,18 +207,86 @@ def _read_meta(key):
     return {'token': key, 'url': url, 'width': 0, 'height': 0, 'size': 0}
 
 
-def _score_frame(frame):
-    alpha = frame.getchannel('A')
-    total = frame.width * frame.height
-    if total <= 0:
+def _gif_info(data):
+    if len(data) < 13 or data[:6] not in (b'GIF87a', b'GIF89a'):
+        return None
+    width, height, packed = struct.unpack('<HHB', data[6:11])
+    if width <= 0 or height <= 0 or width * height > 1_000_000:
+        return None
+    pos = 13
+    if packed & 0x80:
+        pos += 3 * (1 << ((packed & 0x07) + 1))
+    frames = 0
+    total = len(data)
+    while pos < total:
+        block = data[pos]
+        pos += 1
+        if block == 0x3B:
+            break
+        if block == 0x2C:
+            if pos + 9 > total:
+                return None
+            frames += 1
+            ipacked = data[pos + 8]
+            pos += 9
+            if ipacked & 0x80:
+                pos += 3 * (1 << ((ipacked & 0x07) + 1))
+            if pos >= total:
+                return None
+            pos += 1  # LZW minimum code size
+            while pos < total:
+                sub = data[pos]
+                pos += 1
+                if sub == 0:
+                    break
+                pos += sub
+        elif block == 0x21:
+            if pos >= total:
+                return None
+            pos += 1  # Extension label
+            while pos < total:
+                sub = data[pos]
+                pos += 1
+                if sub == 0:
+                    break
+                pos += sub
+        elif block == 0x00:
+            continue
+        else:
+            break
+    if frames <= 0:
+        return None
+    return width, height, frames
+
+
+def _score_rgba(raw, width, height):
+    total = width * height
+    if total <= 0 or len(raw) != total * 4:
         return 0.0, 0.0
-    hist = alpha.histogram()
-    opaque_ratio = sum(hist[17:]) / total
-    if opaque_ratio < 0.02:
+    step = max(1, total // 2000)
+    sampled = 0
+    opaque = 0
+    sr = sg = sb = 0.0
+    sr2 = sg2 = sb2 = 0.0
+    for idx in range(0, total, step):
+        off = idx * 4
+        sampled += 1
+        if raw[off + 3] > 16:
+            opaque += 1
+            r, g, b = raw[off], raw[off + 1], raw[off + 2]
+            sr += r
+            sg += g
+            sb += b
+            sr2 += r * r
+            sg2 += g * g
+            sb2 += b * b
+    opaque_ratio = opaque / sampled if sampled else 0.0
+    if opaque_ratio < 0.02 or opaque == 0:
         return opaque_ratio, 0.0
-    mask = alpha.point(lambda a: 255 if a > 16 else 0)
-    st = ImageStat.Stat(frame.convert('RGB'), mask=mask)
-    std_mean = sum(st.stddev) / 3.0
+    vr = max(0.0, sr2 / opaque - (sr / opaque) ** 2)
+    vg = max(0.0, sg2 / opaque - (sg / opaque) ** 2)
+    vb = max(0.0, sb2 / opaque - (sb / opaque) ** 2)
+    std_mean = (math.sqrt(vr) + math.sqrt(vg) + math.sqrt(vb)) / 3.0
     return opaque_ratio, std_mean
 
 
@@ -229,43 +298,58 @@ def _is_blank_frame(opaque_ratio, std_mean):
     return False
 
 
-def _pick_thumbnail_frame(im, require_animated=True):
-    n_frames = getattr(im, 'n_frames', 1)
-    if require_animated and n_frames < 2:
-        return None
-    if n_frames <= 1:
-        im.seek(0)
-        frame = im.convert('RGBA')
-        frame.thumbnail((240, 180))
-        opaque, std = _score_frame(frame)
-        return None if _is_blank_frame(opaque, std) else frame
+def _encode_rgba_png(raw, width, height):
+    def _chunk(tag, body):
+        crc = zlib.crc32(tag + body) & 0xFFFFFFFF
+        return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', crc)
 
-    cap = min(n_frames - 1, 45)
-    candidates = sorted({1, max(1, cap // 4), max(1, cap // 2), max(1, (3 * cap) // 4), cap})
-    best = None
-    best_score = -1.0
-    best_opaque = 0.0
-    best_std = 0.0
-    for idx in candidates:
-        try:
-            im.seek(idx)
-        except EOFError:
-            break
-        frame = im.convert('RGBA')
-        frame.thumbnail((240, 180))
-        opaque, std = _score_frame(frame)
-        effective = max(std, 20.0) if 0.05 <= opaque <= 0.90 else std
-        score = effective * min(1.0, opaque * 10.0)
-        if score > best_score:
-            best = frame
-            best_score = score
-            best_opaque = opaque
-            best_std = std
-        if idx == 1 and ((opaque >= 0.05 and std >= 12.0) or (0.05 <= opaque <= 0.90)):
-            break
-    if best is None or _is_blank_frame(best_opaque, best_std):
+    stride = width * 4
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        rows.extend(raw[y * stride : (y + 1) * stride])
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + _chunk(b'IHDR', ihdr)
+        + _chunk(b'IDAT', zlib.compress(bytes(rows), 6))
+        + _chunk(b'IEND', b'')
+    )
+
+
+def _render_thumbnail_png(data, require_animated=True, reject_blank=True):
+    info = _gif_info(data)
+    if not info:
         return None
-    return best
+    width, height, frames = info
+    if require_animated and frames < 2:
+        return None
+    scale = min(1.0, 240.0 / width, 180.0 / height)
+    tw = max(1, int(round(width * scale)))
+    th = max(1, int(round(height * scale)))
+    if frames >= 2:
+        vf = f'thumbnail=n={min(frames, 30)},scale={tw}:{th}:flags=lanczos'
+    else:
+        vf = f'scale={tw}:{th}:flags=lanczos'
+    raw = subprocess.check_output(
+        [
+            'ffmpeg', '-v', 'error', '-nostdin', '-threads', '1',
+            '-f', 'gif', '-i', 'pipe:0',
+            '-an', '-sn', '-dn',
+            '-vf', vf,
+            '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1',
+        ],
+        input=data,
+        stderr=subprocess.DEVNULL,
+        timeout=8,
+    )
+    if len(raw) != tw * th * 4:
+        return None
+    if reject_blank:
+        opaque, std = _score_rgba(raw, tw, th)
+        if _is_blank_frame(opaque, std):
+            return None
+    return width, height, _encode_rgba_png(raw, tw, th)
 
 
 def _ensure_in_library(key, data):
@@ -279,13 +363,10 @@ def _ensure_in_library(key, data):
             thumb_bytes = cached_thumb.read_bytes()
             _write_atomic(thumb_dest, lambda out: out.write(thumb_bytes))
         else:
-            with Image.open(io.BytesIO(data), formats=['GIF']) as im:
-                frame = _pick_thumbnail_frame(im, require_animated=False)
-                if frame is None:
-                    im.seek(0)
-                    frame = im.convert('RGBA')
-                    frame.thumbnail((240, 180))
-                _write_atomic(thumb_dest, lambda out: frame.save(out, format='PNG'))
+            rendered = _render_thumbnail_png(data, require_animated=False, reject_blank=False)
+            if rendered is not None:
+                _, _, thumb_bytes = rendered
+                _write_atomic(thumb_dest, lambda out: out.write(thumb_bytes))
     return gif_dest, thumb_dest
 
 
@@ -300,11 +381,9 @@ def _hydrate_entry(key, data, state):
     entry = _read_meta(key)
     entry['size'] = len(data)
     if not entry['width'] or not entry['height']:
-        try:
-            with Image.open(io.BytesIO(data), formats=['GIF']) as im:
-                entry['width'], entry['height'] = im.width, im.height
-        except (OSError, ValueError):
-            pass
+        info = _gif_info(data)
+        if info:
+            entry['width'], entry['height'] = info[0], info[1]
     return entry
 
 
@@ -350,36 +429,32 @@ def preview(url, favs):
         data = fetch(url, MAX_GIF_BYTES)
         if len(data) > MAX_GIF_BYTES:
             return None
-        with Image.open(io.BytesIO(data), formats=['GIF']) as im:
-            if im.width * im.height > 1_000_000:
-                return None
-            width, height = im.width, im.height
-            # Require at least 2 frames (animated GIF) and pick a non-blank thumbnail frame.
-            frame = _pick_thumbnail_frame(im, require_animated=True)
-            if frame is None:
-                return None
-            key = hashlib.sha256(data).hexdigest()
-            gif_path = cache / f'{key}.gif'
-            thumb_path = cache / f'{key}.png'
-            meta_path = cache / f'{key}.meta'
-            meta_bytes = json.dumps(
-                {'url': url, 'width': width, 'height': height, 'size': len(data)},
-                separators=(',', ':'),
-            ).encode('utf-8')
-            _write_atomic(gif_path, lambda out: out.write(data))
-            _write_atomic(thumb_path, lambda out: frame.save(out, format='PNG'))
-            _write_atomic(meta_path, lambda out: out.write(meta_bytes))
-            return {
-                'type': 'item',
-                'token': key,
-                'source': thumb_path.as_uri(),
-                'gifSource': gif_path.as_uri(),
-                'width': width,
-                'height': height,
-                'size': len(data),
-                'favorite': key in favs,
-            }
-    except (OSError, EOFError, ValueError, subprocess.SubprocessError):
+        rendered = _render_thumbnail_png(data, require_animated=True, reject_blank=True)
+        if rendered is None:
+            return None
+        width, height, thumb_bytes = rendered
+        key = hashlib.sha256(data).hexdigest()
+        gif_path = cache / f'{key}.gif'
+        thumb_path = cache / f'{key}.png'
+        meta_path = cache / f'{key}.meta'
+        meta_bytes = json.dumps(
+            {'url': url, 'width': width, 'height': height, 'size': len(data)},
+            separators=(',', ':'),
+        ).encode('utf-8')
+        _write_atomic(gif_path, lambda out: out.write(data))
+        _write_atomic(thumb_path, lambda out: out.write(thumb_bytes))
+        _write_atomic(meta_path, lambda out: out.write(meta_bytes))
+        return {
+            'type': 'item',
+            'token': key,
+            'source': thumb_path.as_uri(),
+            'gifSource': gif_path.as_uri(),
+            'width': width,
+            'height': height,
+            'size': len(data),
+            'favorite': key in favs,
+        }
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 

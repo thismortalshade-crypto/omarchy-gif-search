@@ -23,7 +23,10 @@ A bar widget and keyboard-driven GIF picker for the Omarchy shell. Search Tenor 
 
 ## Dependencies
 
-- `python3` with `Pillow` (`python-pillow`) — thumbnail generation, cache management, and local state persistence
+All runtime dependencies are included in a stock Omarchy installation (`omarchy-base.packages`):
+
+- `python3` (standard library only — no third-party Python packages required)
+- `ffmpeg` — non-blank GIF thumbnail extraction
 - `curl` — on-demand HTTPS requests to `tenor.com` and `media.tenor.com`
 - `wl-copy` (`wl-clipboard`) — Wayland clipboard support out of the box
 
