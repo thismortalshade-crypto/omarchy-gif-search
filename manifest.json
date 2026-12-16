@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.thismortalshade-crypto.gif-search",
+  "name": "GIF Search",
+  "version": "1.3.0",
+  "author": "Mark Dorgan",
+  "license": "MIT",
+  "description": "Search, preview, copy, favorite, and save animated GIFs from the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "GifPicker.qml"
+  },
+  "barWidget": {
+    "displayName": "GIF Search",
+    "description": "Search, preview, copy, favorite, and save animated GIFs",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
