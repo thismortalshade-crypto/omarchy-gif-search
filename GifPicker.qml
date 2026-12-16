@@ -106,6 +106,25 @@ BarWidget {
     enqueueAux(["favorite", token])
   }
 
+  function removeToken(token) {
+    if (!token) return
+    for (let i = 0; i < results.count; i++) {
+      if (results.get(i).token === token) {
+        results.remove(i)
+        if (cursorIndex === i) cursorIndex = results.count > 0 ? Math.min(i, results.count - 1) : -1
+        else if (cursorIndex > i) cursorIndex -= 1
+        if (hoveredIndex === i) hoveredIndex = -1
+        else if (hoveredIndex > i) hoveredIndex -= 1
+        if (results.count === 0 && !worker.running) {
+          if (activeTab === "favorites") message = "emptyFavorites"
+          else if (activeTab === "recents") message = "emptyRecents"
+          else if (activeTab === "search" || activeTab === "trending") message = "empty"
+        }
+        break
+      }
+    }
+  }
+
   function startSearch(query, append) {
     const trimmed = String(query || "").trim()
     if (!trimmed) return
@@ -245,7 +264,7 @@ BarWidget {
             return
           }
           if (obj.type === "item" && root.browsingResults) {
-            if (typeof obj.token !== "string" || typeof obj.source !== "string") return
+            if (typeof obj.token !== "string" || !obj.token || typeof obj.source !== "string" || !obj.source) return
             for (let i = 0; i < results.count; i++) {
               if (results.get(i).token === obj.token) return
             }
@@ -645,17 +664,25 @@ BarWidget {
                 required property int size
                 required property bool favorite
 
-                readonly property bool highlighted: mouse.containsMouse || favMouse.containsMouse || root.cursorIndex === index
+                readonly property bool hovered: mouse.containsMouse || favMouse.containsMouse
+                readonly property bool keyboardFocused: root.hoveredIndex < 0 && catcher.activeFocus && root.cursorIndex === index
+                readonly property bool highlighted: hovered || keyboardFocused
                 readonly property bool playPreview: root.popupOpen && root.animateOnHover && highlighted && gifSource !== ""
 
                 width: grid.cellWidth - Style.space(5)
                 height: grid.cellHeight - Style.space(5)
+                opacity: thumb.status === Image.Error ? 0 : 1
                 color: Qt.alpha(Commons.Color.popups.text, 0.08)
                 radius: Style.space(5)
                 border.color: Commons.Color.accent
                 border.width: highlighted || root.copied === token ? 2 : 0
 
+                Component.onDestruction: {
+                  if (root.hoveredIndex === tile.index) root.hoveredIndex = -1
+                }
+
                 Image {
+                  id: thumb
                   anchors.fill: parent
                   anchors.margins: Style.space(4)
                   fillMode: Image.PreserveAspectFit
@@ -663,6 +690,9 @@ BarWidget {
                   cache: false
                   visible: !animLoader.item || animLoader.item.status !== AnimatedImage.Ready
                   source: tile.source
+                  onStatusChanged: {
+                    if (status === Image.Error) Qt.callLater(() => root.removeToken(tile.token))
+                  }
                 }
 
                 Loader {
@@ -724,6 +754,8 @@ BarWidget {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
+                    onEntered: root.hoveredIndex = tile.index
+                    onExited: if (root.hoveredIndex === tile.index && !mouse.containsMouse) root.hoveredIndex = -1
                     onClicked: function(ev) {
                       ev.accepted = true
                       root.toggleFavorite(tile.token)

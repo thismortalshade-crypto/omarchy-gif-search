@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import quote, unquote, urlsplit
-from PIL import Image
+from PIL import Image, ImageStat
 
 CACHE_TTL = 3600
 TEMP_TTL = 300
@@ -206,6 +206,68 @@ def _read_meta(key):
     return {'token': key, 'url': url, 'width': 0, 'height': 0, 'size': 0}
 
 
+def _score_frame(frame):
+    alpha = frame.getchannel('A')
+    total = frame.width * frame.height
+    if total <= 0:
+        return 0.0, 0.0
+    hist = alpha.histogram()
+    opaque_ratio = sum(hist[17:]) / total
+    if opaque_ratio < 0.02:
+        return opaque_ratio, 0.0
+    mask = alpha.point(lambda a: 255 if a > 16 else 0)
+    st = ImageStat.Stat(frame.convert('RGB'), mask=mask)
+    std_mean = sum(st.stddev) / 3.0
+    return opaque_ratio, std_mean
+
+
+def _is_blank_frame(opaque_ratio, std_mean):
+    if opaque_ratio < 0.02:
+        return True
+    if opaque_ratio > 0.95 and std_mean < 4.0:
+        return True
+    return False
+
+
+def _pick_thumbnail_frame(im, require_animated=True):
+    n_frames = getattr(im, 'n_frames', 1)
+    if require_animated and n_frames < 2:
+        return None
+    if n_frames <= 1:
+        im.seek(0)
+        frame = im.convert('RGBA')
+        frame.thumbnail((240, 180))
+        opaque, std = _score_frame(frame)
+        return None if _is_blank_frame(opaque, std) else frame
+
+    cap = min(n_frames - 1, 45)
+    candidates = sorted({1, max(1, cap // 4), max(1, cap // 2), max(1, (3 * cap) // 4), cap})
+    best = None
+    best_score = -1.0
+    best_opaque = 0.0
+    best_std = 0.0
+    for idx in candidates:
+        try:
+            im.seek(idx)
+        except EOFError:
+            break
+        frame = im.convert('RGBA')
+        frame.thumbnail((240, 180))
+        opaque, std = _score_frame(frame)
+        effective = max(std, 20.0) if 0.05 <= opaque <= 0.90 else std
+        score = effective * min(1.0, opaque * 10.0)
+        if score > best_score:
+            best = frame
+            best_score = score
+            best_opaque = opaque
+            best_std = std
+        if idx == 1 and ((opaque >= 0.05 and std >= 12.0) or (0.05 <= opaque <= 0.90)):
+            break
+    if best is None or _is_blank_frame(best_opaque, best_std):
+        return None
+    return best
+
+
 def _ensure_in_library(key, data):
     gif_dest = library / f'{key}.gif'
     if not gif_dest.is_file():
@@ -218,12 +280,11 @@ def _ensure_in_library(key, data):
             _write_atomic(thumb_dest, lambda out: out.write(thumb_bytes))
         else:
             with Image.open(io.BytesIO(data), formats=['GIF']) as im:
-                try:
-                    im.seek(1)
-                except EOFError:
+                frame = _pick_thumbnail_frame(im, require_animated=False)
+                if frame is None:
                     im.seek(0)
-                frame = im.convert('RGBA')
-                frame.thumbnail((240, 180))
+                    frame = im.convert('RGBA')
+                    frame.thumbnail((240, 180))
                 _write_atomic(thumb_dest, lambda out: frame.save(out, format='PNG'))
     return gif_dest, thumb_dest
 
@@ -293,14 +354,14 @@ def preview(url, favs):
             if im.width * im.height > 1_000_000:
                 return None
             width, height = im.width, im.height
-            # Require at least 2 frames (animated GIF) and skip potentially blank frame 0.
-            im.seek(1)
+            # Require at least 2 frames (animated GIF) and pick a non-blank thumbnail frame.
+            frame = _pick_thumbnail_frame(im, require_animated=True)
+            if frame is None:
+                return None
             key = hashlib.sha256(data).hexdigest()
             gif_path = cache / f'{key}.gif'
             thumb_path = cache / f'{key}.png'
             meta_path = cache / f'{key}.meta'
-            frame = im.convert('RGBA')
-            frame.thumbnail((240, 180))
             meta_bytes = json.dumps(
                 {'url': url, 'width': width, 'height': height, 'size': len(data)},
                 separators=(',', ':'),
